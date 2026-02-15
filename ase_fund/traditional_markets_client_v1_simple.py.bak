@@ -1,0 +1,300 @@
+"""
+Traditional Markets Client - NYSE Top 100, Gold & Silver Futures
+Provides cross-asset correlations for crypto analysis
+"""
+import asyncio
+import httpx
+from typing import Dict, List, Any
+from datetime import datetime, timedelta
+import logging
+
+logger = logging.getLogger(__name__)
+
+class TraditionalMarketsClient:
+    """
+    Fetches data from traditional markets for cross-asset correlation analysis.
+    Uses Yahoo Finance API (free) for stocks and futures data.
+    """
+    
+    # NYSE Top 100 by market cap (major blue chips)
+    NYSE_TOP_100 = [
+        # Tech
+        "AAPL", "MSFT", "GOOGL", "AMZN", "META", "NVDA", "TSLA", "V", "MA", "ADBE",
+        # Finance
+        "JPM", "BAC", "WFC", "GS", "MS", "C", "BLK", "SCHW", "AXP", "USB",
+        # Healthcare
+        "JNJ", "UNH", "PFE", "ABBV", "TMO", "MRK", "ABT", "DHR", "BMY", "LLY",
+        # Consumer
+        "WMT", "PG", "KO", "PEP", "COST", "NKE", "MCD", "SBUX", "HD", "DIS",
+        # Industrial
+        "BA", "CAT", "HON", "UPS", "GE", "MMM", "LMT", "RTX", "DE", "EMR",
+        # Energy
+        "XOM", "CVX", "COP", "SLB", "EOG", "PXD", "VLO", "PSX", "MPC", "OXY",
+        # Telecom
+        "T", "VZ", "TMUS", "CMCSA",
+        # Materials
+        "LIN", "APD", "ECL", "DD", "NEM", "FCX",
+        # Real Estate
+        "AMT", "PLD", "CCI", "EQIX", "PSA", "DLR",
+        # Utilities
+        "NEE", "DUK", "SO", "D", "AEP", "EXC",
+        # Other Major
+        "BRK.B", "TSM", "AVGO", "ORCL", "CRM", "CSCO", "INTC", "AMD", "QCOM", "TXN",
+        "NFLX", "PYPL", "IBM", "NOW", "INTU", "AMAT", "MU", "LRCX", "ADI", "KLAC"
+    ]
+    
+    # Futures symbols
+    GOLD_FUTURES = "GC=F"    # Gold Futures
+    SILVER_FUTURES = "SI=F"  # Silver Futures
+    
+    YAHOO_BASE = "https://query1.finance.yahoo.com/v8/finance/chart"
+    
+    def __init__(self):
+        self._client = None
+    
+    async def _get_client(self):
+        if self._client is None:
+            self._client = httpx.AsyncClient(timeout=30.0)
+        return self._client
+    
+    async def close(self):
+        if self._client:
+            await self._client.aclose()
+    
+    async def _fetch_yahoo_data(self, symbol: str, period: str = "1mo") -> Dict[str, Any]:
+        """Fetch OHLCV data from Yahoo Finance."""
+        try:
+            client = await self._get_client()
+            url = f"{self.YAHOO_BASE}/{symbol}"
+            params = {
+                "interval": "1d",
+                "range": period
+            }
+            
+            response = await client.get(url, params=params)
+            response.raise_for_status()
+            data = response.json()
+            
+            if "chart" in data and "result" in data["chart"] and data["chart"]["result"]:
+                result = data["chart"]["result"][0]
+                meta = result.get("meta", {})
+                quote = result.get("indicators", {}).get("quote", [{}])[0]
+                
+                closes = quote.get("close", [])
+                volumes = quote.get("volume", [])
+                
+                if closes and len(closes) > 0:
+                    # Filter out None values
+                    closes = [c for c in closes if c is not None]
+                    volumes = [v for v in volumes if v is not None]
+                    
+                    if len(closes) < 2:
+                        return {"symbol": symbol, "error": "Insufficient data"}
+                    
+                    current_price = closes[-1]
+                    prev_price = closes[-2] if len(closes) > 1 else closes[-1]
+                    change_1d = ((current_price - prev_price) / prev_price * 100) if prev_price else 0
+                    
+                    # Calculate 30d change
+                    price_30d_ago = closes[0] if len(closes) >= 30 else closes[0]
+                    change_30d = ((current_price - price_30d_ago) / price_30d_ago * 100) if price_30d_ago else 0
+                    
+                    return {
+                        "symbol": symbol,
+                        "price": current_price,
+                        "change_1d": change_1d,
+                        "change_30d": change_30d,
+                        "volume": sum(volumes[-5:]) / 5 if volumes else 0,  # 5-day avg
+                        "prices": closes,
+                        "timestamp": datetime.utcnow().isoformat()
+                    }
+            
+            return {"symbol": symbol, "error": "No data available"}
+            
+        except Exception as e:
+            logger.error(f"❌ Yahoo Finance error for {symbol}: {e}")
+            return {"symbol": symbol, "error": str(e)}
+    
+    async def get_nyse_top_100_summary(self) -> Dict[str, Any]:
+        """Fetch summary statistics for NYSE Top 100."""
+        logger.info("📊 Fetching NYSE Top 100 data...")
+        
+        # Fetch data for all 100 stocks in parallel
+        tasks = [self._fetch_yahoo_data(symbol) for symbol in self.NYSE_TOP_100]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        
+        # Filter successful results
+        valid_results = [r for r in results if isinstance(r, dict) and "price" in r]
+        
+        if not valid_results:
+            return {"error": "No NYSE data available"}
+        
+        # Calculate aggregated metrics
+        avg_change_1d = sum(r["change_1d"] for r in valid_results) / len(valid_results)
+        avg_change_30d = sum(r["change_30d"] for r in valid_results) / len(valid_results)
+        
+        bullish_count = sum(1 for r in valid_results if r["change_1d"] > 0)
+        bearish_count = sum(1 for r in valid_results if r["change_1d"] < 0)
+        
+        # Determine market regime
+        if avg_change_1d > 1:
+            regime = "RISK_ON"
+        elif avg_change_1d < -1:
+            regime = "RISK_OFF"
+        else:
+            regime = "NEUTRAL"
+        
+        return {
+            "total_tracked": len(valid_results),
+            "avg_change_1d": round(avg_change_1d, 2),
+            "avg_change_30d": round(avg_change_30d, 2),
+            "bullish_count": bullish_count,
+            "bearish_count": bearish_count,
+            "bullish_pct": round(bullish_count / len(valid_results) * 100, 1),
+            "regime": regime,
+            "crypto_implication": "BULLISH" if regime == "RISK_ON" else "BEARISH" if regime == "RISK_OFF" else "NEUTRAL",
+            "top_gainers": sorted(valid_results, key=lambda x: x["change_1d"], reverse=True)[:10],
+            "top_losers": sorted(valid_results, key=lambda x: x["change_1d"])[:10],
+            "timestamp": datetime.utcnow().isoformat()
+        }
+    
+    async def get_precious_metals_data(self) -> Dict[str, Any]:
+        """Fetch Gold and Silver futures data."""
+        logger.info("🥇 Fetching Gold & Silver Futures data...")
+        
+        gold_data = await self._fetch_yahoo_data(self.GOLD_FUTURES, period="3mo")
+        silver_data = await self._fetch_yahoo_data(self.SILVER_FUTURES, period="3mo")
+        
+        result = {
+            "gold": gold_data,
+            "silver": silver_data,
+            "gold_silver_ratio": 0,
+            "safe_haven_demand": "NEUTRAL"
+        }
+        
+        # Calculate gold/silver ratio
+        if "price" in gold_data and "price" in silver_data:
+            result["gold_silver_ratio"] = round(gold_data["price"] / silver_data["price"], 2)
+            
+            # Determine safe haven demand
+            gold_up = gold_data.get("change_1d", 0) > 0
+            silver_up = silver_data.get("change_1d", 0) > 0
+            
+            if gold_up and silver_up:
+                result["safe_haven_demand"] = "HIGH"
+                result["crypto_implication"] = "MIXED"  # Can be bullish or bearish for crypto
+            elif gold_up and not silver_up:
+                result["safe_haven_demand"] = "VERY_HIGH"
+                result["crypto_implication"] = "BEARISH"  # Flight to safety
+            else:
+                result["safe_haven_demand"] = "LOW"
+                result["crypto_implication"] = "BULLISH"  # Risk-on
+        
+        return result
+    
+    async def calculate_crypto_correlations(self, crypto_prices: List[float], 
+                                          nyse_data: Dict, 
+                                          metals_data: Dict) -> Dict[str, Any]:
+        """Calculate correlations between crypto and traditional markets."""
+        
+        correlations = {
+            "nyse_correlation": 0.0,
+            "gold_correlation": 0.0,
+            "silver_correlation": 0.0,
+            "interpretation": ""
+        }
+        
+        try:
+            # Simple correlation using price changes
+            if nyse_data.get("avg_change_1d") and len(crypto_prices) > 1:
+                crypto_change = ((crypto_prices[-1] - crypto_prices[0]) / crypto_prices[0] * 100)
+                nyse_change = nyse_data["avg_change_1d"]
+                
+                # Simplified correlation (in practice would use Pearson)
+                if (crypto_change > 0 and nyse_change > 0) or (crypto_change < 0 and nyse_change < 0):
+                    correlations["nyse_correlation"] = 0.7  # Positive
+                else:
+                    correlations["nyse_correlation"] = -0.3  # Negative
+            
+            # Gold correlation
+            gold_data = metals_data.get("gold", {})
+            if "change_1d" in gold_data and len(crypto_prices) > 1:
+                crypto_change = ((crypto_prices[-1] - crypto_prices[0]) / crypto_prices[0] * 100)
+                gold_change = gold_data["change_1d"]
+                
+                if (crypto_change > 0 and gold_change > 0) or (crypto_change < 0 and gold_change < 0):
+                    correlations["gold_correlation"] = 0.5
+                else:
+                    correlations["gold_correlation"] = -0.2
+            
+            # Interpretation
+            if correlations["nyse_correlation"] > 0.5:
+                correlations["interpretation"] = "STRONG_RISK_ON (crypto following stocks)"
+            elif correlations["nyse_correlation"] < -0.5:
+                correlations["interpretation"] = "DIVERGENCE (crypto vs stocks)"
+            elif correlations["gold_correlation"] > 0.5:
+                correlations["interpretation"] = "SAFE_HAVEN (crypto + gold rising)"
+            else:
+                correlations["interpretation"] = "MIXED_SIGNALS"
+        
+        except Exception as e:
+            logger.error(f"❌ Correlation calculation error: {e}")
+        
+        return correlations
+    
+    async def get_full_traditional_markets_analysis(self, crypto_symbol: str, 
+                                                   crypto_prices: List[float] = None) -> Dict[str, Any]:
+        """
+        Complete traditional markets analysis with cross-asset correlations.
+        """
+        logger.info("🌍 [TRADITIONAL MARKETS] Full cross-asset analysis...")
+        
+        # Fetch all data in parallel
+        nyse_task = self.get_nyse_top_100_summary()
+        metals_task = self.get_precious_metals_data()
+        
+        nyse_data, metals_data = await asyncio.gather(nyse_task, metals_task)
+        
+        # Calculate correlations if crypto prices provided
+        correlations = {}
+        if crypto_prices and len(crypto_prices) > 1:
+            correlations = await self.calculate_crypto_correlations(
+                crypto_prices, nyse_data, metals_data
+            )
+        
+        # Composite signal
+        composite_signal = "NEUTRAL"
+        confidence = 50
+        
+        if nyse_data.get("regime") == "RISK_ON" and metals_data.get("safe_haven_demand") == "LOW":
+            composite_signal = "BULLISH"
+            confidence = 75
+        elif nyse_data.get("regime") == "RISK_OFF" and metals_data.get("safe_haven_demand") == "VERY_HIGH":
+            composite_signal = "BEARISH"
+            confidence = 80
+        elif correlations.get("nyse_correlation", 0) > 0.6:
+            composite_signal = nyse_data.get("crypto_implication", "NEUTRAL")
+            confidence = 65
+        
+        # Build summary
+        regime_val = nyse_data.get("regime", "N/A")
+        safe_haven_val = metals_data.get("safe_haven_demand", "N/A")
+        corr_interp = correlations.get("interpretation", "N/A")
+        summary = f"NYSE {regime_val}, Metals {safe_haven_val}, Correlation {corr_interp}"
+        
+        return {
+            "symbol": crypto_symbol,
+            "nyse_top_100": nyse_data,
+            "precious_metals": metals_data,
+            "correlations": correlations,
+            "composite_signal": composite_signal,
+            "confidence": confidence,
+            "summary": summary,
+            "timestamp": datetime.utcnow().isoformat()
+        }
+
+
+async def get_traditional_markets_client():
+    """Factory function to create client."""
+    return TraditionalMarketsClient()
+
